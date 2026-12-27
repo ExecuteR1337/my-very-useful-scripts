@@ -1,0 +1,7 @@
+[Nemo Action]
+Name=Open folder in Lite XL
+Comment=Open selected folder in Lite XL
+Exec=lite-xl "%F"
+Icon-Name=/home/exekuter/.local/share/lite-xl/icon.svg
+Selection=s
+Extensions=dir;

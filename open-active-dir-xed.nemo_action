@@ -1,0 +1,7 @@
+[Nemo Action]
+Name=Open current folder in Xed
+Comment=Open current folder in Xed
+Exec=/home/exekuter/.local/bin/xed-open-dir "%P"
+Icon-Name=accessories-text-editor
+Selection=none
+Extensions=any;

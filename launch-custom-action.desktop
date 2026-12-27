@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=xinput settings
+Exec=/home/exekuter/.config/autostart_actions.sh
+Name[en_US]=launch-custom-action.desktop
+Comment[en_US]=Custom script that prepares the hardware for use, and some additional stuff. Can be used to automate actions on launch

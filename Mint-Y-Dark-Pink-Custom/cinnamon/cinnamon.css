@@ -1,0 +1,6 @@
+@import url("/usr/share/themes/Mint-Y-Dark-Pink/cinnamon/cinnamon.css");
+
+/* all panels transparency, no edge shadow */
+.panel-top, .panel-bottom, .panel-left, .panel-right {
+  background-color: rgba(29, 29, 33, 0.80);
+  box-shadow: none; }

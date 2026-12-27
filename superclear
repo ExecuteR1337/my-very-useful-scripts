@@ -1,0 +1,79 @@
+#!/bin/bash
+# call this shi with sudo (terminal) or pkexec if no cli
+set -e
+
+if [ "$EUID" -ne 0 ]; then
+    echo "run me with sudo or pkexec bro" >&2
+    exit 1
+fi
+
+# who called this shi: sudo sets SUDO_USER, pkexec sets PKEXEC_UID
+REAL_USER="${SUDO_USER:-}"
+if [ -z "$REAL_USER" ] && [ -n "${PKEXEC_UID:-}" ]; then
+    REAL_USER="$(id -nu "$PKEXEC_UID")"
+fi
+[ "$REAL_USER" = "root" ] && REAL_USER=""
+
+# makes same behaviour with or without a terminal
+export DEBIAN_FRONTEND=noninteractive
+
+# disk before this shi
+used_bytes()
+{
+    df -B1 --output=source,used / /home 2>/dev/null | tail -n +2 | sort -u | awk '{s+=$2} END {print s}'
+}
+before=$(used_bytes)
+
+
+# root level stuff
+# unused packages + their configs, then the whole downloaded .deb cache
+apt-get autoremove --purge -y
+apt-get clean
+
+# leftover configs of packages that were removed earlier ("rc" in dpkg -l)
+dpkg -l | awk '/^rc/ {print $2}' | xargs -r apt-get purge -y
+
+# crash reports and core dumps, only useful for bug reports you'll never send
+rm -rf /var/crash/*
+rm -f /var/lib/systemd/coredump/*
+
+# old syslogs
+journalctl --rotate
+journalctl --vacuum-time=7d
+journalctl --vacuum-size=200M
+
+# flatpak runtimes noone uses anymore
+command -v flatpak >/dev/null && flatpak uninstall --system --unused -y
+
+
+# user-level stuff
+if [ -n "$REAL_USER" ]; then
+    sudo -Hu "$REAL_USER" bash -l -s <<'EOF' || true
+# delete the damn bash history tmp files, didnt figure out how to stop them from appearing
+find "$HOME" -maxdepth 1 -name ".bash_history-*.tmp" -delete
+
+# flatpak cleanup (NOTE, IF APP IS REMOVED, ITS CONFIGS WILL GET CLEANED TOO)
+flatpak uninstall --user --unused --delete-data -y
+
+# screw this dependency systems' cache, all of it gets re-downloaded when needed
+command -v pip  >/dev/null && pip cache purge
+rm -rf "$HOME/.cargo/registry/cache/"* "$HOME/.cargo/registry/src/"* "$HOME/.cargo/git/checkouts/"*
+
+# go is gotta go!
+if command -v go >/dev/null; then
+    go clean -modcache -cache
+fi
+
+# thumbnails nobody looked at for 30 days, mostly of files that are long gone
+find "$HOME/.cache/thumbnails" -type f -atime +30 -delete 2>/dev/null
+EOF
+fi
+
+# did we clean anything? does it make sense? who knows, we just erased all outputs... life is meaningless.
+clear 2>/dev/null || true
+
+# oh nevermind, screen is not all empty, enjoy seing how much got cleared :3
+after=$(used_bytes)
+freed=$((before - after))
+[ "$freed" -lt 0 ] && freed=0
+numfmt --to=iec "$freed"

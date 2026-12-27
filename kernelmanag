@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+
+"""kernelmanag: can list dpkg/boot/module kernels (including orphans/deps) and purge non-running ones
+
+usage:
+  kernelmanag list [--files]
+  kernelmanag rm <name> [--yes] [--force]
+
+list:
+  groups linux-* dpkg entries, /lib/modules, and /boot files by version
+  shows if [RUNNING], state (INSTALLED, ORPHAN/RESIDUAL), size, dpkg status,
+  reverse deps (Depends/Recommends) and file count ([--files] prints their paths)
+
+rm <name>:
+  name must be exact: version (6.8.0-50), release (6.8.0-50-generic) or package name
+  always blocks running kernels. blocks if apt would touch other packages unless --force
+  runs apt-get purge (--yes adds -y), then prompts to delete matching /boot and
+  /lib/modules leftovers ([--yes] skips prompt)
+
+run without sudo, it is needed only for the removal commands
+requires python 3.8+, dpkg-query, apt-get
+"""
+
+import argparse
+import os
+import re
+import stat
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+KERNEL_PKG_RE = re.compile(r"^linux-(?:.+?-)?(\d+\.\d+\.\d+\S*)$")
+BOOT_FILE_RE = re.compile(
+    r"^(?:vmlinu[xz]|initrd\.img|config|System\.map|abi|retpoline)-(\d+\.\d+\.\d+.*?)(?:\.old.*)?$"
+)
+BASE_RE = re.compile(r"\d+\.\d+\.\d+(?:-\d+)?")
+DISK_DIRS = ("/lib/modules/", "/usr/lib/modules/", "/boot/")
+UPDATE_GRUB = "/usr/sbin/update-grub"
+
+def run(cmd):
+    return subprocess.run(cmd, text=True, capture_output=True, check=False)
+
+def run_root(cmd):
+    if os.geteuid() != 0: cmd = ["sudo"] + cmd
+    print("running:", " ".join(cmd), flush=True)
+    code = subprocess.call(cmd)
+    if code != 0: sys.exit(code)
+
+def base_of(rel):
+    # makes 6.8.0-50-generic associated with 6.8.0-50
+    m = BASE_RE.match(rel)
+    return m.group() if m else rel
+
+def is_running(rel):
+    # also true for shared parts, like headers 6.8.0-50 when 6.8.0-50-generic is running
+    return f"{os.uname().release}-".startswith(f"{rel}-")
+
+def is_installed(status):
+    # second letter is the real state: n = not installed, c = only config files
+    return status[1:2] not in ("n", "c")
+
+def version_key(ver):
+    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", ver)]
+
+def human_size(num_bytes):
+    for unit in ("B", "KB", "MB", "GB"):
+        if num_bytes < 1024:
+            return f"{num_bytes:.1f}{unit}" if unit != "B" else f"{num_bytes}B"
+        num_bytes /= 1024
+    return f"{num_bytes:.1f}TB"
+
+def parse_dpkg_db():
+    # status, name, version, all deps
+    fmt = "${db:Status-Abbrev}\t${Package}\t${Version}\t${Pre-Depends},${Depends},${Recommends}\n"
+    res = run(["dpkg-query", "-W", f"-f={fmt}"])
+    if res.returncode != 0:
+        print(res.stderr.strip(), file=sys.stderr)
+        sys.exit(1)
+
+    pkgs = {}
+    rev_deps = defaultdict(dict)
+
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 4: continue
+        status, name, version, deps = parts[:4]
+        status = status.strip()
+
+        m = KERNEL_PKG_RE.match(name)
+        if m:
+            pkgs[name] = {"status": status, "version": version, "rel": m.group(1)}
+
+        if not is_installed(status): continue
+        for clause in re.split(r"[,|]", deps):
+            target = clause.strip().split(" ")[0].split(":")[0]
+            if target.startswith("linux-") and target != name:
+                rev_deps[target][name] = status
+
+    return pkgs, rev_deps
+
+def scan_disk():
+    # (release, path) for /lib/modules dirs and kernel files in /boot
+    found = [(p.name, p) for p in Path("/lib/modules").glob("*") if p.is_dir()]
+    for p in Path("/boot").glob("*"):
+        m = BOOT_FILE_RE.match(p.name)
+        if m and p.is_file():
+            found.append((m.group(1), p))
+    return found
+
+def discover_kernels(pkgs):
+    groups = defaultdict(lambda: {"packages": [], "files": {}, "orphans": []})
+
+    def add_file(key, path):
+        try: st = os.lstat(path)
+        except OSError: return
+        if not stat.S_ISDIR(st.st_mode):
+            groups[key]["files"][path] = st.st_size
+
+    # one call for all packages, their file lists are separated by an empty line
+    names = sorted(pkgs)
+    file_lists = run(["dpkg-query", "-L"] + names).stdout.split("\n\n")
+    for name, paths in zip(names, file_lists):
+        info = pkgs[name]
+        key = base_of(info["rel"])
+        groups[key]["packages"].append((name, info["status"], info["version"]))
+        for path in paths.splitlines():
+            # DISK_DIRS are covered by scan_disk below
+            if not path.startswith(DISK_DIRS):
+                add_file(key, path)
+
+    installed_rels = {i["rel"] for i in pkgs.values() if is_installed(i["status"])}
+    for rel, entry in scan_disk():
+        key = base_of(rel)
+        if rel not in installed_rels:
+            groups[key]["orphans"].append(str(entry))
+        if entry.is_file():
+            add_file(key, str(entry))
+            continue
+        for root, _, files in os.walk(entry):
+            for fn in files:
+                add_file(key, os.path.join(root, fn))
+
+    return groups
+
+def cmd_list(args):
+    running = base_of(os.uname().release)
+    pkgs, rev_deps = parse_dpkg_db()
+    groups = discover_kernels(pkgs)
+
+    for kver in sorted(groups, key=version_key):
+        info = groups[kver]
+        files = info["files"]
+        marker = " [RUNNING]" if kver == running else ""
+        has_installed = any(is_installed(st) for _, st, _ in info["packages"])
+        state = "INSTALLED" if has_installed else "ORPHAN/RESIDUAL"
+
+        print(f"{kver}{marker}  ({state}, {human_size(sum(files.values()))})")
+        for name, st, ver in info["packages"]:
+            deps = list(rev_deps.get(name, {}).items())
+            dep_str = ""
+            if deps:
+                dep_names = ", ".join(f"{d}({s})" for d, s in deps[:5])
+                extra = f" +{len(deps) - 5} more" if len(deps) > 5 else ""
+                dep_str = f"\n    ^--- used by: {dep_names}{extra}\n"
+            print(f"  pkg: {name} [{st}] {ver}{dep_str}")
+
+        if info["orphans"]:
+            print(f"  orphans: {', '.join(sorted(info['orphans']))}")
+
+        if args.files:
+            for path in sorted(files):
+                print(f"    {path}")
+        else:
+            print(f"      files: {len(files)} (use --files to print all)")
+        print()
+
+def cmd_rm(args):
+    target = args.name
+    pkgs, _ = parse_dpkg_db()
+
+    # exact matches only, and paths come from the disk scan, never from user input
+    matched_pkgs = sorted(
+        name for name, info in pkgs.items()
+        if target in (name, info["rel"], base_of(info["rel"]))
+    )
+    leftovers = [(rel, p) for rel, p in scan_disk() if target in (rel, base_of(rel))]
+
+    if not matched_pkgs and not leftovers:
+        print(f"no kernel packages or files found for '{target}'.")
+        sys.exit(1)
+
+    # dry run shows everything apt would really touch, including reverse deps
+    changed = set(matched_pkgs)
+    if matched_pkgs:
+        res = run(["apt-get", "-s", "purge"] + matched_pkgs)
+        if res.returncode != 0:
+            print(res.stderr.strip(), file=sys.stderr)
+            sys.exit(1)
+        changed.update(re.findall(r"^(?:Remv|Purg|Inst) ([^\s:]+)", res.stdout, re.M))
+
+    rels = [rel for rel, _ in leftovers] + [pkgs[n]["rel"] for n in changed if n in pkgs]
+    if any(is_running(rel) for rel in rels):
+        print(f"refusing to remove active kernel ({os.uname().release}).", file=sys.stderr)
+        sys.exit(1)
+
+    extra = sorted(changed - set(matched_pkgs))
+    if extra and not args.force:
+        print("blocked, apt would also remove or install (use --force to override):")
+        for name in extra:
+            print(f"  {name}")
+        sys.exit(1)
+
+    if matched_pkgs:
+        run_root(["apt-get", "purge"] + (["-y"] if args.yes else []) + matched_pkgs)
+
+    paths = [str(p) for _, p in leftovers if os.path.lexists(p)]
+    if not paths: return
+
+    print("leftover files/dirs:")
+    for p in paths:
+        print(f"  {p}")
+    if not args.yes:
+        ans = input("delete these leftovers? [y/n] ").strip().lower()
+        if ans != "y": return
+
+    run_root(["rm", "-rf", "--"] + paths)
+    if any(p.startswith("/boot/") for p in paths) and os.path.exists(UPDATE_GRUB):
+        run_root([UPDATE_GRUB])
+    print("removed leftovers.")
+
+def main():
+    parser = argparse.ArgumentParser(prog="kernelmanag")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="lists kernels, metadata, files and reverse deps")
+    p_list.add_argument("--files", action="store_true", help="prints every file path")
+    p_list.set_defaults(func=cmd_list)
+
+    p_rm = sub.add_parser("rm", help="removes a kernel")
+    p_rm.add_argument("name", help="exact kernel version, release or package name")
+    p_rm.add_argument("--yes", action="store_true", help="skip confirmation prompt")
+    p_rm.add_argument("--force", action="store_true", help="allow apt to touch other packages")
+    p_rm.set_defaults(func=cmd_rm)
+
+    args = parser.parse_args()
+    args.func(args)
+
+if __name__ == "__main__":
+    main()
