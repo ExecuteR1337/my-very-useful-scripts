@@ -1,6 +1,6 @@
 # Repo with my configs
 
-> FUTURE ME, NOTE! almost none of these are plug and play
+> FUTURE ME, NOTE! almost none of these are plug and play <br>
 > check what each does before applying.
 
 ## List:
